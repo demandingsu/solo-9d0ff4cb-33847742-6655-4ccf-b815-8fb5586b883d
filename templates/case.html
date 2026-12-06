@@ -116,7 +116,7 @@
   <h2>四、核对结果（按复查优先级排序）</h2>
   {% if results %}
   <table>
-    <tr><th>复查优先级</th><th>袋号</th><th>当前总粒数</th><th>错种下限</th><th>错种上限</th><th>结论</th></tr>
+    <tr><th>复查优先级</th><th>袋号</th><th>当前总粒数</th><th>错种下限</th><th>错种上限</th><th>结论</th><th>交班说明</th></tr>
     {% for r in results %}
     <tr class="{{ 'release' if r.releasable else '' }}">
       <td>{{ r.priority }}</td>
@@ -128,10 +128,53 @@
         {% if r.releasable %}<span class="ok-tag">可放行</span>
         {% else %}<span class="bad-tag">待复查</span>{% endif %}
       </td>
+      <td>
+        <a class="btn explain-btn"
+           href="{{ url_for('explain_bag', cid=case.id, bag=r.bag, v=fingerprint) }}"
+           data-case-id="{{ case.id }}">
+          {% if r.releasable %}查看结论{% else %}为什么还不能放行{% endif %}
+        </a>
+      </td>
     </tr>
     {% endfor %}
   </table>
-  <p class="muted">规则：错种下限最高的袋优先复查，下限相同比上限；只有错种上限为 0 的袋才放行。</p>
+  <p class="muted">规则：错种下限最高的袋优先复查，下限相同比上限；只有错种上限为 0 的袋才放行。点“交班说明”可查看该袋干净/有错两种分法的最少分歧。</p>
+  <script>
+  // 核算期间核对单一有改动，交班说明链接即携带旧版本号，打开后只提示重新查看、不显示旧分法。
+  window.SEEDCHECK_CASE_VERSION = {{ fingerprint|tojson }};
+  (function () {
+    var currentVersion = window.SEEDCHECK_CASE_VERSION;
+    function attachVersion(version) {
+      document.querySelectorAll("a.explain-btn").forEach(function (a) {
+        var url = new URL(a.href, window.location.origin);
+        url.searchParams.set("v", version);
+        a.href = url.pathname + url.search;
+      });
+    }
+    attachVersion(currentVersion);
+    var cid = document.querySelector("a.explain-btn")
+      ? document.querySelector("a.explain-btn").dataset.caseId : null;
+    function refreshVersion() {
+      if (!cid) return;
+      fetch("{{ url_for('version_json', cid=case.id) }}", { cache: "no-store" })
+        .then(function (r) { return r.ok ? r.json() : null; })
+        .then(function (data) {
+          if (data && data.version && data.version !== currentVersion) {
+            currentVersion = data.version;
+            attachVersion(currentVersion);
+            window.dispatchEvent(new CustomEvent("seedcheck:case-changed",
+              { detail: { version: currentVersion } }));
+          }
+        })
+        .catch(function () {});
+    }
+    setInterval(refreshVersion, 4000);
+    document.addEventListener("visibilitychange", function () {
+      if (!document.hidden) refreshVersion();
+    });
+    window.addEventListener("focus", refreshVersion);
+  })();
+  </script>
   {% else %}
   <p class="muted">保存袋子初始数据后显示结果。</p>
   {% endif %}

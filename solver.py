@@ -72,7 +72,11 @@ class Model:
                 c[k - 1] -= 1.0
         return c
 
-    def _build_constraints(self, extra_measurements=()):
+    def _raw_constraints(self, extra_measurements=()):
+        """构造约束的原始部分 (A, lb, ub)：A·x 在 [lb, ub] 之间。
+
+        x 为长度 T 的“各次倒袋错种数”变量。供单目标求解与双副本说明模型复用。
+        """
         rows, lb, ub = [], [], []
         for k in range(1, self.T + 1):
             op = self.ops[k - 1]
@@ -96,6 +100,10 @@ class Model:
             rhs = float(m.wrong - self.init_wrong[m.bag])
             lb.append(rhs)
             ub.append(rhs)
+        return rows, lb, ub
+
+    def _build_constraints(self, extra_measurements=()):
+        rows, lb, ub = self._raw_constraints(extra_measurements)
         if not rows:
             return []
         return [LinearConstraint(np.array(rows), np.array(lb), np.array(ub))]
@@ -147,6 +155,145 @@ class Model:
         lo = self.init_wrong[bag] + v_lo
         hi = self.init_wrong[bag] - v_hi
         return int(round(lo)), int(round(hi))
+
+
+    def explain_bag(self, bag):
+        """交班说明：为指定袋找两种都满足整单倒袋与清点记录的分法。
+
+        - 分法 A：该袋最后错种数为 0（没有错种）；
+        - 分法 B：该袋最后错种数 >= 1（至少一粒错种）。
+        两种分法都满足全部约束，并在“分法不同的倒袋步数”尽可能少的前提下给出。
+
+        返回 dict：
+          status: "clean"（已确定干净，上限 0）/ "dirty"（已确定有错，下限 >=1）
+                  / "ambiguous"（两种可能都存在，附两种分法）/ "infeasible"
+          其余字段随状态给出（见下）。
+        """
+        if bag not in self.bags:
+            return {"bag": bag, "status": "infeasible"}
+        lo, hi = self.bag_range(bag)
+        if hi == 0:
+            return {"bag": bag, "status": "clean", "min_wrong": lo, "max_wrong": hi}
+        if lo >= 1:
+            return {"bag": bag, "status": "dirty", "min_wrong": lo, "max_wrong": hi}
+
+        if not self._check_step0_measurements():
+            return {"bag": bag, "status": "infeasible"}
+
+        T = self.T
+        if T == 0:
+            # 没有倒袋时错种数是确定值，理论上不会落到这里，稳妥处理
+            return {"bag": bag, "status": "infeasible"}
+
+        rows, raw_lb, raw_ub = self._raw_constraints()
+        A = np.array(rows) if rows else np.zeros((0, T))
+        raw_lb = np.array(raw_lb, dtype=float)
+        raw_ub = np.array(raw_ub, dtype=float)
+        m_con = A.shape[0]
+
+        # 变量排布：[x_1..x_T | y_1..y_T | z_1..z_T]
+        # x = 干净分法（该袋最终 0 错种），y = 有错分法（该袋最终 >=1），z = 分歧指示
+        nvar = 3 * T
+        M = np.array([op.amount for op in self.ops], dtype=float)  # |x-y| <= amount
+
+        blocks, lb_parts, ub_parts = [], [], []
+        # 1) x、y 各自满足整单约束
+        blocks.append(np.hstack([A, np.zeros_like(A), np.zeros((m_con, T))]))
+        lb_parts.append(raw_lb)
+        ub_parts.append(raw_ub)
+        blocks.append(np.hstack([np.zeros_like(A), A, np.zeros((m_con, T))]))
+        lb_parts.append(raw_lb)
+        ub_parts.append(raw_ub)
+
+        # 2) 分歧指示：z_k=0 时 x_k=y_k；z_k=1 时自由
+        for k in range(T):
+            e = np.zeros(nvar)
+            e[k] = 1.0
+            e[T + k] = -1.0
+            e[2 * T + k] = -M[k]
+            blocks.append(e.copy())
+            lb_parts.append(-np.inf)
+            ub_parts.append(0.0)
+            e2 = np.zeros(nvar)
+            e2[k] = -1.0
+            e2[T + k] = 1.0
+            e2[2 * T + k] = -M[k]
+            blocks.append(e2)
+            lb_parts.append(-np.inf)
+            ub_parts.append(0.0)
+
+        # 3) 目标袋最终错种数：w = init_wrong[bag] + c·（x 或 y）
+        cbag = self._w_coeffs(bag, T)
+        rhs0 = -float(self.init_wrong[bag])
+        ex = np.zeros(nvar)
+        ex[:T] = cbag
+        blocks.append(ex.copy())  # 干净：c·x = -init_wrong → 最终 0
+        lb_parts.append(rhs0)
+        ub_parts.append(rhs0)
+        ey = np.zeros(nvar)
+        ey[T:2 * T] = cbag
+        blocks.append(ey.copy())  # 有错：c·y >= 1 - init_wrong → 最终 >= 1
+        lb_parts.append(1.0 - float(self.init_wrong[bag]))
+        ub_parts.append(np.inf)
+
+        C = np.vstack(blocks)
+        constraints = [
+            LinearConstraint(
+                C,
+                np.concatenate([np.atleast_1d(np.asarray(p, dtype=float)) for p in lb_parts]),
+                np.concatenate([np.atleast_1d(np.asarray(p, dtype=float)) for p in ub_parts]),
+            )
+        ]
+        bounds = Bounds(
+            np.zeros(nvar),
+            np.concatenate([M, M, np.ones(T)]),
+        )
+        integrality = np.ones(nvar)  # x、y 为整数；z 为 0/1 指示变量（全部整数）
+        objective = np.concatenate([np.zeros(2 * T), np.ones(T)])  # 最小化分歧步数
+        res = milp(
+            c=objective,
+            constraints=constraints,
+            integrality=integrality,
+            bounds=bounds,
+        )
+        if res.status != 0:
+            return {"bag": bag, "status": "infeasible"}
+
+        sol = res.x
+        x_vals = [int(round(v)) for v in sol[:T]]
+        y_vals = [int(round(v)) for v in sol[T:2 * T]]
+        diff_steps = [k + 1 for k in range(T) if x_vals[k] != y_vals[k]]
+
+        def final_wrong(vals):
+            return int(self.init_wrong[bag] + round(float(cbag @ np.array(vals))))
+
+        clean_wrong = final_wrong(x_vals)
+        dirty_wrong = final_wrong(y_vals)
+        assert clean_wrong == 0 and dirty_wrong >= 1
+        assert len(diff_steps) == int(round(float(res.fun)))
+
+        return {
+            "bag": bag,
+            "status": "ambiguous",
+            "min_wrong": lo,
+            "max_wrong": hi,
+            "min_diff_steps": len(diff_steps),
+            "diff_steps": diff_steps,
+            "steps": [
+                {
+                    "step": k + 1,
+                    "src": self.ops[k].src,
+                    "dst": self.ops[k].dst,
+                    "amount": self.ops[k].amount,
+                    "clean_wrong": x_vals[k],
+                    "dirty_wrong": y_vals[k],
+                    "different": x_vals[k] != y_vals[k],
+                }
+                for k in range(T)
+            ],
+            "clean_final": clean_wrong,
+            "dirty_final": dirty_wrong,
+        }
 
 
 def compute_results(model):

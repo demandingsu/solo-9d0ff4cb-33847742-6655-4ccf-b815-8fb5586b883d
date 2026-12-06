@@ -1,4 +1,6 @@
 """Flask 核对页：豆种混装后各袋错种数范围核对。"""
+import hashlib
+import json
 import os
 
 from flask import (
@@ -59,6 +61,20 @@ def create_app():
         ms = [Measurement(r["after_step"], r["bag_no"], r["wrong"]) for r in ms_rows]
         return case, bags, ops, ms, ms_rows
 
+    def case_fingerprint(bags, ops, ms):
+        """核对单当前内容的版本指纹：袋子/倒袋/补记任一改动都会变化。"""
+        payload = json.dumps(
+            {
+                "bags": sorted((i, t, w) for i, (t, w) in bags.items()),
+                "ops": [(o.src, o.dst, o.amount) for o in ops],
+                "measurements": sorted(
+                    (m.after_step, m.bag, m.wrong) for m in ms
+                ),
+            },
+            ensure_ascii=False,
+        )
+        return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:16]
+
     @app.get("/")
     def index():
         db = dbmod.get_db()
@@ -115,6 +131,7 @@ def create_app():
             locked=locked,
             max_bags=MAX_BAGS,
             max_ops=MAX_OPS,
+            fingerprint=case_fingerprint(bags, ops, ms),
         )
 
     @app.post("/case/<int:cid>/bags")
@@ -249,6 +266,35 @@ def create_app():
         case, bags, ops, ms, _ = load_case_or_404(cid)
         results = compute_results(Model(bags, ops, ms)) if bags else []
         return jsonify({"case": cid, "results": results})
+
+    @app.get("/case/<int:cid>/version.json")
+    def version_json(cid):
+        case, bags, ops, ms, _ = load_case_or_404(cid)
+        return jsonify({"case": cid, "version": case_fingerprint(bags, ops, ms)})
+
+    @app.get("/case/<int:cid>/explain/<int:bag>")
+    def explain_bag(cid, bag):
+        case, bags, ops, ms, _ = load_case_or_404(cid)
+        if bag not in bags:
+            abort(404)
+        current_version = case_fingerprint(bags, ops, ms)
+        view_version = request.args.get("v")
+        stale = bool(view_version and view_version != current_version)
+        explanation = None
+        if not stale:
+            model = Model(bags, ops, ms)
+            explanation = model.explain_bag(bag)
+        return render_template(
+            "explain.html",
+            case=case,
+            bag=bag,
+            ops=ops,
+            explanation=explanation,
+            stale=stale,
+            view_version=view_version,
+            current_version=current_version,
+            fresh_url=url_for("explain_bag", cid=cid, bag=bag),
+        )
 
     return app
 

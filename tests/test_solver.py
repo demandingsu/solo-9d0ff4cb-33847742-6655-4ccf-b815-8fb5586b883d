@@ -1,4 +1,5 @@
 """求解器单元测试：手算可验证的场景。"""
+import itertools
 import os
 import sys
 
@@ -13,6 +14,33 @@ def make(bags, ops=(), ms=()):
         [Op(*o) for o in ops],
         [Measurement(*m) for m in ms],
     )
+
+
+def brute_feasible_vectors(model):
+    """独立于 MILP：逐步模拟，枚举所有满足倒袋约束的错种分配向量。"""
+    out = []
+    ranges = [range(op.amount + 1) for op in model.ops]
+    for vec in itertools.product(*ranges):
+        wrong = {b: model.init_wrong[b] for b in model.bags}
+        total = {b: model.init_total[b] for b in model.bags}
+        snapshots = {0: dict(wrong)}
+        ok = True
+        for k, op in enumerate(model.ops, start=1):
+            xk = vec[k - 1]
+            if xk > wrong[op.src] or (op.amount - xk) > (total[op.src] - wrong[op.src]):
+                ok = False
+                break
+            wrong[op.src] -= xk
+            wrong[op.dst] += xk
+            total[op.src] -= op.amount
+            total[op.dst] += op.amount
+            snapshots[k] = dict(wrong)
+        if not ok:
+            continue
+        if any(snapshots[m.after_step][m.bag] != m.wrong for m in model.measurements):
+            continue
+        out.append((vec, dict(wrong)))
+    return out
 
 
 def test_split_then_merge_deterministic():
@@ -101,3 +129,91 @@ def test_priority_ordering():
     assert by_bag[3]["priority"] == 1  # 上限最高（下限并列 0 时比上限）
     assert by_bag[1]["priority"] == 2
     assert by_bag[2]["priority"] == 3
+
+
+# ---------------- 交班说明（explain_bag） ----------------
+
+def test_explain_determined_clean_and_dirty():
+    # 补记后 1 号确定干净、2 号确定有错：直接给结论，不构造两种分法
+    m = make({1: (100, 10), 2: (0, 0)}, [(1, 2, 30)], [(1, 1, 0)])
+    c = m.explain_bag(1)
+    assert c["status"] == "clean" and c["max_wrong"] == 0
+    assert "steps" not in c
+    d = m.explain_bag(2)
+    assert d["status"] == "dirty" and d["min_wrong"] >= 1
+    assert "steps" not in d
+
+
+def test_explain_no_ops_uses_initials():
+    # 没有倒袋：错种数由初始登记确定，干净/有错直接下结论
+    m = make({1: (10, 3), 2: (5, 0)})
+    assert m.explain_bag(1)["status"] == "dirty"
+    assert m.explain_bag(2)["status"] == "clean"
+
+
+def test_explain_minimal_diff_one_step():
+    # 单步部分倒袋：2 号可干净（倒 0 错种）也可有错（倒 ≥1），最少分歧 1 步
+    m = make({1: (100, 10), 2: (0, 0)}, [(1, 2, 30)])
+    e = m.explain_bag(2)
+    assert e["status"] == "ambiguous"
+    assert e["clean_final"] == 0 and e["dirty_final"] >= 1
+    assert e["min_diff_steps"] == 1 and e["diff_steps"] == [1]
+    assert len(e["steps"]) == 1 and e["steps"][0]["different"] is True
+    # 两种分法给出的错种数都在可行域 0..30 内
+    assert 0 <= e["steps"][0]["clean_wrong"] <= 30
+    assert 0 <= e["steps"][0]["dirty_wrong"] <= 30
+    # 与独立枚举一致
+    feas = brute_feasible_vectors(m)
+    vectors = {v for v, _ in feas}
+    assert (e["steps"][0]["clean_wrong"],) in vectors
+    assert (e["steps"][0]["dirty_wrong"],) in vectors
+
+
+def test_explain_minimal_diff_two_steps_matches_bruteforce():
+    # 经穷举确认的场景：3 号干净/有错翻转至少需要 2 个步骤不同
+    bags = {1: (2, 1), 2: (2, 1), 3: (2, 0)}
+    ops = [(1, 2, 1), (1, 3, 1), (2, 1, 1)]
+    m = make(bags, ops)
+    e = m.explain_bag(3)
+    assert e["status"] == "ambiguous"
+    assert e["min_diff_steps"] == 2
+    assert e["diff_steps"] == [1, 2]
+    # 独立暴力枚举复核最少分歧
+    feas = brute_feasible_vectors(m)
+    clean = [v for v, w in feas if w[3] == 0]
+    dirty = [v for v, w in feas if w[3] >= 1]
+    assert clean and dirty
+    brute_min = min(
+        sum(a != b for a, b in zip(c, d)) for c in clean for d in dirty
+    )
+    assert brute_min == 2
+    # MILP 给出的两条向量本身都可行，且结论正确
+    xv = tuple(s["clean_wrong"] for s in e["steps"])
+    yv = tuple(s["dirty_wrong"] for s in e["steps"])
+    final = {v: w for v, w in feas}
+    assert final[xv][3] == 0 and final[yv][3] >= 1
+    assert sum(a != b for a, b in zip(xv, yv)) == 2
+
+
+def test_explain_respects_measurements():
+    # 补记固定第 1 次倒走 2 粒错种；第 2 次是部分倒袋，1 号最终错种仍有两种可能
+    m = make(
+        {1: (10, 5), 2: (0, 0)},
+        [(1, 2, 4), (1, 2, 3)],
+        [(1, 1, 3)],  # 第 1 步后 1 号还剩 3 错种 → 第 1 次倒走 2 粒错种
+    )
+    e = m.explain_bag(1)
+    assert e["status"] == "ambiguous"
+    assert e["steps"][0]["clean_wrong"] == e["steps"][0]["dirty_wrong"] == 2
+    feas = brute_feasible_vectors(m)
+    vectors = {v for v, _ in feas}
+    assert tuple(s["clean_wrong"] for s in e["steps"]) in vectors
+    assert tuple(s["dirty_wrong"] for s in e["steps"]) in vectors
+    # 第 1 步被补记锁死，只有第 2 步可以分歧
+    assert e["diff_steps"] == [2]
+    assert e["clean_final"] == 0 and e["dirty_final"] >= 1
+
+
+def test_explain_unknown_bag():
+    m = make({1: (10, 1)})
+    assert m.explain_bag(99)["status"] == "infeasible"

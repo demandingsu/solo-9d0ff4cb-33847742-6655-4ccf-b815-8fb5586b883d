@@ -1,0 +1,115 @@
+{% extends "base.html" %}
+{% block title %}交班说明 · 核对单 #{{ case.id }} 第{{ bag }}袋{% endblock %}
+{% block content %}
+<section>
+  <h2>交班说明：核对单 #{{ case.id }}「{{ case.name }}」第{{ bag }}袋</h2>
+  <p>
+    <a class="btn" href="{{ url_for('case_page', cid=case.id) }}">← 返回核对页</a>
+  </p>
+</section>
+
+{% if stale %}
+<section>
+  <h2>核对单已改动，请重新查看</h2>
+  <div class="flash error" style="margin:0">
+    本页依据的是改动前的核对单（版本 <code>{{ view_version }}</code>）；
+    当前核对单版本为 <code>{{ current_version }}</code>。旧分法已不适用，不予显示。
+  </div>
+  <p style="margin-top:14px">
+    <a class="btn" href="{{ fresh_url }}">按最新核对单重新查看第{{ bag }}袋</a>
+  </p>
+</section>
+{% else %}
+{% if explanation.status == 'infeasible' %}
+<section>
+  <h2>无法核算</h2>
+  <p class="bad-tag">当前记录互相矛盾，模型不存在可行分法，请回核对页检查倒袋与补记记录。</p>
+</section>
+{% elif explanation.status == 'clean' %}
+<section>
+  <h2>结论：第{{ bag }}袋已确定干净，可以放行</h2>
+  <p>
+    在所有满足整单倒袋与清点记录的分法下，第{{ bag }}袋最后错种数都是
+    <strong>0</strong>（错种下限 {{ explanation.min_wrong }}、上限 {{ explanation.max_wrong }}）。
+  </p>
+  <p class="muted">该袋已无嫌疑，无需再比较两种分法；志愿者可据此直接放行。</p>
+</section>
+{% elif explanation.status == 'dirty' %}
+<section>
+  <h2>结论：第{{ bag }}袋已确定有错种，不能放行</h2>
+  <p>
+    在所有满足整单倒袋与清点记录的分法下，第{{ bag }}袋最后至少有
+    <strong>{{ explanation.min_wrong }}</strong> 粒错种
+    （错种下限 {{ explanation.min_wrong }}、上限 {{ explanation.max_wrong }}）。
+  </p>
+  <p class="muted">该袋确定含错种，无需再比较两种分法；请安排复查挑拣。</p>
+</section>
+{% else %}
+<section>
+  <h2>为什么第{{ bag }}袋还不能放行</h2>
+  <p>
+    现有记录下第{{ bag }}袋的错种数范围是
+    <strong>{{ explanation.min_wrong }}～{{ explanation.max_wrong }} 粒</strong>，
+    干净和有错两种情况都讲得通。下面给出<strong>两种都满足整单倒袋和清点记录</strong>的分法：
+  </p>
+  <ul>
+    <li><span class="ok-tag">分法 A（该袋干净）</span>：第{{ bag }}袋最后错种数 = {{ explanation.clean_final }}；</li>
+    <li><span class="bad-tag">分法 B（该袋有错种）</span>：第{{ bag }}袋最后错种数 ≥ 1（本分法为 {{ explanation.dirty_final }} 粒）。</li>
+  </ul>
+  <p>
+    两种分法只在
+    <strong>{{ explanation.min_diff_steps }} 个倒袋步骤</strong>
+    （第 {{ explanation.diff_steps|join('、') }} 步）上有差别，且这是能让该袋结论翻转所需的
+    <strong>最少分歧步数</strong>；其余步骤两种分法完全一致。
+  </p>
+
+  <table>
+    <tr>
+      <th>步号</th><th>倒袋</th><th>倒粒数</th>
+      <th>分法 A 倒出错种<br>（该袋干净）</th>
+      <th>分法 B 倒出错种<br>（该袋有错种）</th>
+    </tr>
+    {% for s in explanation.steps %}
+    <tr class="{{ 'diff-row' if s.different else '' }}">
+      <td>
+        第{{ s.step }}步
+        {% if s.different %}<span class="diff-flag">不同</span>{% endif %}
+      </td>
+      <td>第{{ s.src }}袋 → 第{{ s.dst }}袋</td>
+      <td>{{ s.amount }}</td>
+      <td>{{ s.clean_wrong }} 粒</td>
+      <td>{{ s.dirty_wrong }} 粒</td>
+    </tr>
+    {% endfor %}
+  </table>
+  <p class="muted">
+    表中每行是该次倒袋所转移的错种数；标“不同”的行即两种分法有分歧的步骤。
+    两种分法均满足：每次倒出的错种不超过来源袋当时的错种、好种也够倒，且符合全部补记清点结果。
+  </p>
+</section>
+{% endif %}
+
+<script>
+// 打开说明后若核对单被改动，立即作废当前分法并提示重新查看，不保留旧结果。
+(function () {
+  var viewedVersion = {{ current_version|tojson }};
+  var cid = {{ case.id }};
+  function check() {
+    fetch("{{ url_for('version_json', cid=case.id) }}", { cache: "no-store" })
+      .then(function (r) { return r.ok ? r.json() : null; })
+      .then(function (data) {
+        if (data && data.version && data.version !== viewedVersion) {
+          window.location.search = "?v=" + encodeURIComponent(viewedVersion);
+        }
+      })
+      .catch(function () {});
+  }
+  setInterval(check, 4000);
+  document.addEventListener("visibilitychange", function () {
+    if (!document.hidden) check();
+  });
+  window.addEventListener("focus", check);
+})();
+</script>
+{% endif %}
+{% endblock %}
